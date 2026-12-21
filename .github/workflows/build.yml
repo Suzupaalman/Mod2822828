@@ -1,0 +1,46 @@
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: mine
+
+      - name: Get upstream MiniDayZ 1.5.0 source
+        run: git clone --depth 1 https://github.com/BenigJester/Mini-Dayz.git upstream
+
+      - name: Merge your changes onto upstream
+        run: |
+          mkdir src
+          cp -a upstream/. src/
+          rm -rf src/.git mine/.git
+          cp -a mine/. src/
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Android SDK packages
+        run: |
+          SDKMANAGER=/usr/local/lib/android/sdk/cmdline-tools/latest/bin/sdkmanager
+          yes | "$SDKMANAGER" --licenses > /dev/null
+          "$SDKMANAGER" "platforms;android-36" "build-tools;36.0.0"
+
+      - name: Build debug APK
+        working-directory: src
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: MiniDayZ-debug
+          path: src/app/build/outputs/apk/debug/*.apk
