@@ -1,0 +1,248 @@
+name: GBC full scan
+
+on:
+  push:
+    paths:
+      - "**/*.gb"
+      - "**/*.gbc"
+      - "**/*.zip"
+  workflow_dispatch:
+    inputs:
+      archive_path:
+        description: "path ของ .zip หรือรอม เช่น private/test.zip (เว้นว่างได้)"
+        required: false
+      screenshot_dir:
+        description: "โฟลเดอร์ screenshot ของเกม เช่น private/shots (เว้นว่างได้)"
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "stable"
+
+      - name: ติดตั้งเครื่องมือ
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y binwalk
+          pip install pillow
+          python3 -c "import PIL; print('Pillow', PIL.__version__)"
+          command -v binwalk
+
+      - name: ติดตั้ง gbgraphics (เสริม)
+        continue-on-error: true
+        run: |
+          go install github.com/drpaneas/gbgraphics@latest
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: ติดตั้ง ghb (เสริม)
+        continue-on-error: true
+        run: |
+          git clone --depth 1 https://github.com/Geospace/ghb.git /tmp/ghb
+          cd /tmp/ghb && make
+          echo "/tmp/ghb" >> "$GITHUB_PATH"
+
+      - name: หาและเตรียมรอม
+        id: prep
+        env:
+          INPUT_PATH: ${{ inputs.archive_path }}
+        run: |
+          set -e
+          mkdir -p work out
+          if [ -n "$INPUT_PATH" ]; then
+            SRC="$INPUT_PATH"
+          else
+            SRC=$(find . -path ./.git -prune -o -path ./out -prune -o -path ./work -prune -o -type f \( -iname '*.gb' -o -iname '*.gbc' -o -iname '*.zip' \) -print | head -n 1)
+          fi
+          if [ -z "$SRC" ]; then
+            echo "ไม่พบไฟล์ที่จะสแกน" >&2
+            exit 1
+          fi
+          case "$SRC" in
+            *.zip|*.ZIP) unzip -o "$SRC" -d work/ ;;
+            *) cp "$SRC" work/ ;;
+          esac
+          ROM=$(find work -type f \( -iname '*.gb' -o -iname '*.gbc' \) | head -n 1)
+          if [ -z "$ROM" ]; then
+            echo "ไม่พบ .gb หรือ .gbc" >&2
+            exit 1
+          fi
+          echo "rom=$ROM" >> "$GITHUB_OUTPUT"
+
+      - name: ตรวจ header ด้วย ghb (เสริม)
+        continue-on-error: true
+        env:
+          ROM: ${{ steps.prep.outputs.rom }}
+        run: |
+          mkdir -p out/ghb
+          ghb "$ROM" > out/ghb/header.txt 2>&1 || true
+
+      - name: สแกนชั้นไบนารีด้วย binwalk
+        env:
+          ROM: ${{ steps.prep.outputs.rom }}
+        run: |
+          mkdir -p out/binwalk
+          binwalk "$ROM" > out/binwalk/signatures.txt 2>&1 || true
+
+      - name: แกะกราฟิกด้วย gbgraphics (ต้องมี screenshot)
+        continue-on-error: true
+        env:
+          ROM: ${{ steps.prep.outputs.rom }}
+          SHOTS: ${{ inputs.screenshot_dir }}
+        run: |
+          if [ -z "$SHOTS" ] || [ ! -d "$SHOTS" ]; then
+            echo "ข้าม: ไม่ได้ระบุ screenshot_dir"
+            exit 0
+          fi
+          mkdir -p out/gbgraphics
+          for img in "$SHOTS"/*.png; do
+            [ -e "$img" ] || continue
+            name=$(basename "$img" .png)
+            gbgraphics --img "$img" --output "out/gbgraphics/$name" "$ROM" || true
+          done
+
+      - name: สแกนรอมด้วย Python
+        env:
+          ROM: ${{ steps.prep.outputs.rom }}
+        run: |
+          cat > scan.py <<'PY'
+          import sys, os, json, re, csv, hashlib
+          from PIL import Image
+
+          CART = {0x00: "ROM ONLY", 0x01: "MBC1", 0x02: "MBC1+RAM", 0x03: "MBC1+RAM+BATTERY",
+                  0x0F: "MBC3+TIMER+BATTERY", 0x10: "MBC3+TIMER+RAM+BATTERY", 0x11: "MBC3",
+                  0x12: "MBC3+RAM", 0x13: "MBC3+RAM+BATTERY", 0x19: "MBC5", 0x1A: "MBC5+RAM",
+                  0x1B: "MBC5+RAM+BATTERY", 0x1C: "MBC5+RUMBLE", 0x1D: "MBC5+RUMBLE+RAM",
+                  0x1E: "MBC5+RUMBLE+RAM+BATTERY"}
+
+          def read_header(rom):
+              hc = 0
+              for i in range(0x134, 0x14D):
+                  hc = (hc - rom[i] - 1) & 0xFF
+              gc_stored = (rom[0x14E] << 8) | rom[0x14F]
+              gc_calc = (sum(rom) - rom[0x14E] - rom[0x14F]) & 0xFFFF
+              code = rom[0x148]
+              return {
+                  "title": rom[0x134:0x144].split(b"\x00")[0].decode("ascii", "replace"),
+                  "cgb_flag": hex(rom[0x143]),
+                  "supports_gbc": rom[0x143] in (0x80, 0xC0),
+                  "requires_gbc": rom[0x143] == 0xC0,
+                  "cart_type": hex(rom[0x147]),
+                  "cart_name": CART.get(rom[0x147], "UNKNOWN"),
+                  "rom_size_code": hex(code),
+                  "expected_size": (32768 << code) if code <= 8 else None,
+                  "header_checksum_ok": hc == rom[0x14D],
+                  "global_checksum_ok": gc_calc == gc_stored,
+              }
+
+          def scan_strings(rom, out_dir):
+              n = 0
+              with open(os.path.join(out_dir, "strings.csv"), "w", newline="", encoding="utf-8") as f:
+                  w = csv.writer(f)
+                  w.writerow(["offset", "text", "status"])
+                  for m in re.finditer(rb"[\x20-\x7e]{6,}", rom):
+                      w.writerow([hex(m.start()), m.group().decode("ascii"), "candidate"])
+                      n += 1
+              return n
+
+          def decode_tile(b):
+              px = []
+              for r in range(8):
+                  lo, hi = b[2 * r], b[2 * r + 1]
+                  for bit in range(7, -1, -1):
+                      px.append((((hi >> bit) & 1) << 1) | ((lo >> bit) & 1))
+              return tuple(px)
+
+          def scan_tiles(rom, out_dir, max_sheets=300):
+              gfx = os.path.join(out_dir, "gfx")
+              os.makedirs(gfx, exist_ok=True)
+              chunk, shades = 1024, {0: 255, 1: 170, 2: 85, 3: 0}
+              cands = []
+              for off in range(0, len(rom) - chunk + 1, chunk):
+                  tiles = [decode_tile(rom[off + i: off + i + 16]) for i in range(0, chunk, 16)]
+                  valid = [t for t in tiles if len(set(t)) >= 2]
+                  if len(valid) < 48:
+                      continue
+                  distinct = len(set(valid))
+                  if not (4 <= distinct <= 60):
+                      continue
+                  cands.append((len(valid) / 64, off, distinct, tiles))
+              cands.sort(key=lambda c: (-c[0], c[1]))
+              top = []
+              for score, off, distinct, tiles in cands[:max_sheets]:
+                  img = Image.new("L", (128, 32))
+                  for idx, t in enumerate(tiles):
+                      x0, y0 = (idx % 16) * 8, (idx // 16) * 8
+                      for p, v in enumerate(t):
+                          img.putpixel((x0 + p % 8, y0 + p // 8), shades[v])
+                  img.save(os.path.join(gfx, f"tiles_{off:06x}_s{score:.2f}.png"))
+                  top.append({"offset": hex(off), "score": round(score, 2), "distinct": distinct})
+              return len(cands), top[:20]
+
+          def main():
+              rom_path, out_dir = sys.argv[1], sys.argv[2]
+              os.makedirs(out_dir, exist_ok=True)
+              rom = open(rom_path, "rb").read()
+              hdr = read_header(rom)
+              hdr["file"] = os.path.basename(rom_path)
+              hdr["size_bytes"] = len(rom)
+              hdr["sha1"] = hashlib.sha1(rom).hexdigest()
+              with open(os.path.join(out_dir, "header.json"), "w", encoding="utf-8") as f:
+                  json.dump(hdr, f, ensure_ascii=False, indent=2)
+              n_str = scan_strings(rom, out_dir)
+              n_blocks, top = scan_tiles(rom, out_dir)
+              warnings = []
+              if not hdr["header_checksum_ok"]:
+                  warnings.append("header checksum ไม่ตรง")
+              if not hdr["global_checksum_ok"]:
+                  warnings.append("global checksum ไม่ตรง")
+              if hdr["expected_size"] and hdr["expected_size"] != len(rom):
+                  warnings.append("ขนาดไฟล์ไม่ตรงกับ header")
+              if hdr["cart_name"] == "UNKNOWN":
+                  warnings.append("ชนิด cartridge ไม่รู้จัก")
+              manifest = {
+                  "note": "ผู้สมัครทั้งหมดยังไม่ได้ยืนยัน",
+                  "header": hdr,
+                  "string_candidates": n_str,
+                  "tile_sheet_candidates": n_blocks,
+                  "top_tile_sheets": top,
+                  "warnings": warnings,
+              }
+              with open(os.path.join(out_dir, "MANIFEST.json"), "w", encoding="utf-8") as f:
+                  json.dump(manifest, f, ensure_ascii=False, indent=2)
+              print(json.dumps(manifest, ensure_ascii=False, indent=2))
+
+          if __name__ == "__main__":
+              main()
+          PY
+          python3 scan.py "$ROM" out/python
+
+      - name: รวมผลและสร้าง manifest
+        run: |
+          {
+            echo "# GBC scan"
+            echo "ROM: ${{ steps.prep.outputs.rom }}"
+            echo "gbgraphics: $(ls out/gbgraphics 2>/dev/null | wc -l) ไฟล์"
+            echo "ghb: $([ -s out/ghb/header.txt ] && echo มีผล || echo ไม่มีผล)"
+            echo "binwalk: $([ -s out/binwalk/signatures.txt ] && echo มีผล || echo ไม่มีผล)"
+          } > out/SUMMARY.txt
+          cat out/SUMMARY.txt
+
+      - name: อัปโหลดผล (ไม่รวมตัวรอม)
+        uses: actions/upload-artifact@v4
+        with:
+          name: gbc-scan
+          path: out/
+          retention-days: 3
